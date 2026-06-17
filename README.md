@@ -32,7 +32,7 @@
 
 - Windows
 - PowerShell 5.1 或更高版本
-- 已安装 Python 3.10 或更高版本，并可通过 `py -3` 调用
+- 已安装 Python 3.10 或更高版本，并可通过 `python` 调用
 - 本机存在 Codex Desktop 本地数据目录，通常是 `%USERPROFILE%\\.codex`
 
 ## 快速使用
@@ -52,31 +52,31 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\launch_ui.ps1 -InstallShor
 ### 查看当前状态
 
 ```powershell
-py -3 .\sync_backend.py --json status
+python .\sync_backend.py --json status
 ```
 
 ### 执行同步
 
 ```powershell
-py -3 .\sync_backend.py --json sync
+python .\sync_backend.py --json sync
 ```
 
 ### 手动创建备份
 
 ```powershell
-py -3 .\sync_backend.py --json backup
+python .\sync_backend.py --json backup
 ```
 
 ### 从最新备份恢复
 
 ```powershell
-py -3 .\sync_backend.py --json restore
+python .\sync_backend.py --json restore
 ```
 
 ### 运行测试
 
 ```powershell
-py -3 -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 ```
 
 ## 备份说明
@@ -91,6 +91,8 @@ py -3 -m unittest discover -s tests -v
 - Codex Desktop 开着也可以同步；如果它正在生成回复或保存历史，工具可能会等待几秒
 - 恢复备份会覆盖当前状态，最稳妥的做法仍然是在恢复前暂停正在运行的 Codex 任务
 - 如果同步完成后历史列表没有立刻刷新，重开一次 Codex Desktop 即可
+- 如果你手动删除了某个对话的会话文件，后续同步会把它视为已移除，不会再把它重新挂回侧边栏
+- 如果切回官方账号登录后 `config.toml` 里没有 `model_provider`，工具会按 Codex 默认的 `openai` 归属同步旧 API / custom provider 会话
 - 新版 Codex 可能还会按当前项目目录显示历史。如果同步后仍然看不到旧对话，先确认是否打开了旧对话原来的项目目录；本工具默认不会批量改写线程的 `cwd` 项目归属。
 
 ## 项目文件

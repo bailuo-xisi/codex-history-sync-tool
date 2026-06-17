@@ -27,7 +27,7 @@ function Invoke-Backend {
     throw "缺少后端脚本: $script:BackendPath"
   }
 
-  $output = & py -3 $script:BackendPath @Arguments 2>&1
+  $output = & python $script:BackendPath @Arguments 2>&1
   $exitCode = $LASTEXITCODE
   $text = (($output | ForEach-Object { "$_" }) -join [Environment]::NewLine).Trim()
   if (-not $text) {
@@ -164,6 +164,9 @@ function Get-FriendlyStatus {
   if ([int]$Status.missing_session_index_entries -gt 0) {
     $parts += "$($Status.missing_session_index_entries) 条侧边栏索引待补回"
   }
+  if ($Status.PSObject.Properties.Name -contains 'stale_session_index_entries' -and [int]$Status.stale_session_index_entries -gt 0) {
+    $parts += "$($Status.stale_session_index_entries) 条侧边栏索引待清理"
+  }
   return "需要同步：" + ($parts -join '，') + '。'
 }
 
@@ -178,10 +181,13 @@ function Apply-State {
 
   $script:LatestState = $Status
 
-  $providerLabel.Text = "当前账号/Provider: $($Status.current_provider)"
+  $providerSource = if ($Status.current_provider_source -eq 'default') { '默认推断' } else { '配置文件' }
+  $authMethod = if ($Status.current_auth_method) { $Status.current_auth_method } else { '未指定' }
+  $providerLabel.Text = "当前账号/Provider: $($Status.current_provider) ($providerSource)    登录方式: $authMethod"
   $modelLabel.Text = if ($Status.current_model) { "当前模型: $($Status.current_model)    待修正: $($Status.model_movable_threads)" } else { '当前模型: 未读取到' }
   $summaryLabel.Text = "历史线程: $($Status.total_threads)    会话文件: $($Status.session_file_count)    侧边栏索引: $($Status.indexed_threads)"
-  $repairLabel.Text = "待修复: $($Status.movable_threads)    数据库: $($Status.movable_database_threads)    模型: $($Status.model_movable_threads)    会话文件: $($Status.movable_session_threads)    索引: $($Status.missing_session_index_entries)"
+  $staleIndex = if ($Status.PSObject.Properties.Name -contains 'stale_session_index_entries') { $Status.stale_session_index_entries } else { 0 }
+  $repairLabel.Text = "待修复: $($Status.movable_threads)    数据库: $($Status.movable_database_threads)    模型: $($Status.model_movable_threads)    会话文件: $($Status.movable_session_threads)    索引补回: $($Status.missing_session_index_entries)    索引清理: $staleIndex"
   $pathLabel.Text = "数据位置: $($Status.codex_home)"
   $statusLabel.Text = Get-FriendlyStatus $Status
 
@@ -416,6 +422,9 @@ $syncButton.Add_Click({
     Append-Log "会话文件同步前: $(Format-Counts $result.session_before_counts)"
     Append-Log "会话文件同步后: $(Format-Counts $result.session_after_counts)"
     Append-Log "侧边栏索引已重建: $($result.rewritten_index_entries) 条，补回 $($result.missing_session_index_entries_before) 条。"
+    if ($result.PSObject.Properties.Name -contains 'pruned_session_index_entries') {
+      Append-Log "已清理缺失会话文件的侧边栏索引 $($result.pruned_session_index_entries) 条，跳过数据库残留线程 $($result.skipped_missing_session_file_threads) 条。"
+    }
     Append-Log "备份文件: $($result.backup_path)"
     Apply-State $result.status
     [System.Windows.Forms.MessageBox]::Show('同步完成。如果侧边栏没有马上刷新，重新打开 Codex 即可。', '同步完成', 'OK', 'Information') | Out-Null

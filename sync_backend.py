@@ -16,6 +16,7 @@ SESSION_FILENAME_PATTERN = re.compile(
     r"rollout-.*-(?P<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$"
 )
 UTC = timezone.utc
+DEFAULT_MODEL_PROVIDER = "openai"
 DEFAULT_DB_TIMEOUT_SECONDS = 30.0
 WRITE_OPERATION_TIMEOUT_SECONDS = 0.5
 WRITE_LOCK_RETRY_LIMIT = 40
@@ -99,16 +100,25 @@ def write_text_exact(path: Path, text: str) -> None:
             temp_path.unlink()
 
 
+def parse_config_string(config_text: str, key: str) -> str | None:
+    match = re.search(rf'(?m)^\s*{re.escape(key)}\s*=\s*"([^"]+)"', config_text)
+    return match.group(1) if match else None
+
+
 def parse_current_provider(config_text: str) -> str:
-    match = re.search(r'(?m)^\s*model_provider\s*=\s*"([^"]+)"', config_text)
-    if not match:
-        raise RuntimeError("Could not find model_provider in config.toml.")
-    return match.group(1)
+    return parse_config_string(config_text, "model_provider") or DEFAULT_MODEL_PROVIDER
+
+
+def parse_current_provider_source(config_text: str) -> str:
+    return "config" if parse_config_string(config_text, "model_provider") else "default"
 
 
 def parse_current_model(config_text: str) -> str | None:
-    match = re.search(r'(?m)^\s*model\s*=\s*"([^"]+)"', config_text)
-    return match.group(1) if match else None
+    return parse_config_string(config_text, "model")
+
+
+def parse_current_auth_method(config_text: str) -> str | None:
+    return parse_config_string(config_text, "preferred_auth_method")
 
 
 @contextmanager
@@ -335,6 +345,14 @@ def scan_session_records(paths: Paths) -> list[SessionRecord]:
     return records
 
 
+def should_require_session_file(paths: Paths) -> bool:
+    return paths.sessions_dir.exists()
+
+
+def session_thread_ids(records: list[SessionRecord]) -> set[str]:
+    return {record.thread_id for record in records}
+
+
 def read_session_index(paths: Paths) -> OrderedDict[str, dict[str, str]]:
     entries: OrderedDict[str, dict[str, str]] = OrderedDict()
     if not paths.session_index_path.exists():
@@ -432,6 +450,8 @@ def restore_metadata(paths: Paths, backup_path: Path) -> dict[str, object]:
 def rebuild_session_index(paths: Paths, conn: sqlite3.Connection) -> dict[str, int]:
     started_at = time.monotonic()
     existing_entries = read_session_index(paths)
+    required_session_ids = session_thread_ids(scan_session_records(paths))
+    require_session_file = should_require_session_file(paths)
     columns = get_thread_columns(conn)
     select_parts = ["id"]
     if "title" in columns:
@@ -447,11 +467,16 @@ def rebuild_session_index(paths: Paths, conn: sqlite3.Connection) -> dict[str, i
         ORDER BY id ASC
         """
     ).fetchall()
-    db_ids = {str(row["id"]) for row in db_rows}
+    raw_db_ids = {str(row["id"]) for row in db_rows}
+    eligible_db_rows = [
+        row for row in db_rows if not require_session_file or str(row["id"]) in required_session_ids
+    ]
+    db_ids = {str(row["id"]) for row in eligible_db_rows}
     existing_ids = set(existing_entries)
+    stale_index_ids = existing_ids - required_session_ids if require_session_file else set()
 
     merged: list[dict[str, str]] = []
-    for row in db_rows:
+    for row in eligible_db_rows:
         thread_id = str(row["id"])
         existing_entry = existing_entries.get(thread_id)
         title = str(row["title"]) if "title" in columns and row["title"] else thread_id
@@ -466,6 +491,8 @@ def rebuild_session_index(paths: Paths, conn: sqlite3.Connection) -> dict[str, i
 
     for thread_id, entry in existing_entries.items():
         if thread_id not in db_ids:
+            if thread_id in stale_index_ids:
+                continue
             merged.append(entry)
 
     merged.sort(key=lambda item: (parse_index_timestamp(item["updated_at"]), item["id"]))
@@ -474,7 +501,9 @@ def rebuild_session_index(paths: Paths, conn: sqlite3.Connection) -> dict[str, i
     return {
         "rewritten_index_entries": len(merged),
         "missing_session_index_entries_before": len(db_ids - existing_ids),
-        "preserved_index_only_entries": len(existing_ids - db_ids),
+        "pruned_session_index_entries": len(stale_index_ids),
+        "skipped_missing_session_file_threads": len(raw_db_ids - db_ids),
+        "preserved_index_only_entries": len((existing_ids - db_ids) - stale_index_ids),
         "duration_ms": elapsed_ms(started_at),
     }
 
@@ -548,6 +577,8 @@ def update_provider_assignments(
 ) -> dict[str, object]:
     started_at = time.monotonic()
     last_error: sqlite3.OperationalError | None = None
+    eligible_thread_ids = sorted(session_thread_ids(scan_session_records(paths)))
+    require_session_file = should_require_session_file(paths)
 
     for attempt in range(1, WRITE_LOCK_RETRY_LIMIT + 1):
         try:
@@ -576,6 +607,29 @@ def update_provider_assignments(
 
                 set_sql = ", ".join(set_parts)
                 where_sql = " OR ".join(f"({part})" for part in where_parts)
+                skipped_missing_session_file_threads = 0
+                if require_session_file:
+                    conn.execute("CREATE TEMP TABLE IF NOT EXISTS sync_existing_sessions (id TEXT PRIMARY KEY)")
+                    conn.execute("DELETE FROM sync_existing_sessions")
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO sync_existing_sessions (id) VALUES (?)",
+                        [(thread_id,) for thread_id in eligible_thread_ids],
+                    )
+                    skipped_missing_session_file_threads = int(
+                        conn.execute(
+                            f"""
+                            SELECT COUNT(*)
+                            FROM threads
+                            WHERE ({where_sql})
+                            AND id NOT IN (SELECT id FROM sync_existing_sessions)
+                            """,
+                            where_params,
+                        ).fetchone()[0]
+                    )
+                    where_sql = (
+                        f"({where_sql}) "
+                        "AND id IN (SELECT id FROM sync_existing_sessions)"
+                    )
                 updated_rows = conn.execute(
                     f"UPDATE threads SET {set_sql} WHERE {where_sql}",
                     (*set_params, *where_params),
@@ -590,6 +644,7 @@ def update_provider_assignments(
                 "lock_wait_ms": elapsed_ms(started_at),
                 "synced_fields": synced_fields,
                 "updated_rows": updated_rows,
+                "skipped_missing_session_file_threads": skipped_missing_session_file_threads,
                 "before_counts": counts_to_rows(before_counts),
                 "after_counts": counts_to_rows(after_counts),
                 "before_model_counts": model_counts_to_rows(before_model_counts),
@@ -663,8 +718,12 @@ def get_status(paths: Paths) -> dict[str, object]:
     ensure_environment(paths)
     config_text = read_text(paths.config_path)
     current_provider = parse_current_provider(config_text)
+    current_provider_source = parse_current_provider_source(config_text)
     current_model = parse_current_model(config_text)
+    current_auth_method = parse_current_auth_method(config_text)
     session_records = scan_session_records(paths)
+    existing_session_thread_ids = session_thread_ids(session_records)
+    require_session_file = should_require_session_file(paths)
     session_provider_counts = ordered_counts([record.model_provider for record in session_records])
     session_model_counts = ordered_counts([record.model or "(empty)" for record in session_records])
     session_movable_ids = {
@@ -683,8 +742,22 @@ def get_status(paths: Paths) -> dict[str, object]:
         provider_model_counts = query_provider_model_counts(conn) if "model" in columns else []
         cwd_counts = query_cwd_counts(conn) if "cwd" in columns else []
         total_threads = int(conn.execute("SELECT COUNT(*) FROM threads").fetchone()[0])
-        provider_movable = count_mismatched(conn, "model_provider", current_provider)
-        model_movable = count_mismatched(conn, "model", current_model) if "model" in columns else None
+        provider_movable_ids = {
+            str(row["id"])
+            for row in conn.execute(
+                "SELECT id FROM threads WHERE model_provider IS NULL OR model_provider <> ?",
+                (current_provider,),
+            )
+        }
+        model_movable_ids = None
+        if "model" in columns and current_model:
+            model_movable_ids = {
+                str(row["id"])
+                for row in conn.execute(
+                    "SELECT id FROM threads WHERE model IS NULL OR model <> ?",
+                    (current_model,),
+                )
+            }
         where_parts = ["model_provider IS NULL OR model_provider <> ?"]
         params: list[str] = [current_provider]
         if "model" in columns and current_model:
@@ -694,8 +767,28 @@ def get_status(paths: Paths) -> dict[str, object]:
         db_movable_ids = {str(row["id"]) for row in conn.execute(f"SELECT id FROM threads WHERE {where_sql}", params)}
         db_thread_query = "SELECT id FROM threads WHERE archived = 0" if "archived" in columns else "SELECT id FROM threads"
         db_thread_ids = {str(row["id"]) for row in conn.execute(db_thread_query)}
-        missing_index_ids = db_thread_ids - set(index_entries) if should_check_index else set()
-        sync_candidate_ids = db_movable_ids | session_movable_ids | missing_index_ids
+        index_eligible_thread_ids = (
+            db_thread_ids & existing_session_thread_ids if require_session_file else db_thread_ids
+        )
+        missing_index_ids = index_eligible_thread_ids - set(index_entries) if should_check_index else set()
+        stale_index_ids = set(index_entries) - existing_session_thread_ids if require_session_file else set()
+        visible_db_movable_ids = (
+            db_movable_ids & existing_session_thread_ids if require_session_file else db_movable_ids
+        )
+        visible_provider_movable_ids = (
+            provider_movable_ids & existing_session_thread_ids
+            if require_session_file
+            else provider_movable_ids
+        )
+        visible_model_movable = None
+        if model_movable_ids is not None:
+            visible_model_movable = len(
+                model_movable_ids & existing_session_thread_ids
+                if require_session_file
+                else model_movable_ids
+            )
+        hidden_missing_session_file_threads = len(db_thread_ids - index_eligible_thread_ids)
+        sync_candidate_ids = visible_db_movable_ids | session_movable_ids | missing_index_ids | stale_index_ids
 
     return {
         "codex_home": str(paths.codex_home),
@@ -705,12 +798,16 @@ def get_status(paths: Paths) -> dict[str, object]:
         "sessions_dir": str(paths.sessions_dir),
         "backup_dir": str(paths.backup_dir),
         "current_provider": current_provider,
+        "current_provider_source": current_provider_source,
         "current_model": current_model,
+        "current_auth_method": current_auth_method,
         "total_threads": total_threads,
         "movable_threads": len(sync_candidate_ids),
-        "provider_movable_threads": provider_movable,
-        "model_movable_threads": model_movable,
-        "movable_database_threads": len(db_movable_ids),
+        "provider_movable_threads": len(visible_provider_movable_ids),
+        "model_movable_threads": visible_model_movable,
+        "movable_database_threads": len(visible_db_movable_ids),
+        "database_threads_without_session_file": hidden_missing_session_file_threads,
+        "stale_session_index_entries": len(stale_index_ids),
         "movable_session_threads": len(session_movable_ids),
         "missing_session_index_entries": len(missing_index_ids),
         "indexed_threads": len(index_entries),
@@ -762,6 +859,7 @@ def sync_to_current_provider(paths: Paths) -> dict[str, object]:
         "synced_fields": db_summary["synced_fields"],
         "updated_rows": db_summary["updated_rows"],
         "updated_session_files": session_summary["updated_session_files"],
+        "skipped_missing_session_file_threads": db_summary["skipped_missing_session_file_threads"],
         "provider_movable_threads": status_before["provider_movable_threads"],
         "model_movable_threads": status_before["model_movable_threads"],
         "backup_path": str(backup_path),
@@ -778,6 +876,8 @@ def sync_to_current_provider(paths: Paths) -> dict[str, object]:
         "lock_attempts": db_summary["attempts"],
         "rewritten_index_entries": index_summary["rewritten_index_entries"],
         "missing_session_index_entries_before": index_summary["missing_session_index_entries_before"],
+        "pruned_session_index_entries": index_summary["pruned_session_index_entries"],
+        "skipped_missing_session_file_index_threads": index_summary["skipped_missing_session_file_threads"],
         "preserved_index_only_entries": index_summary["preserved_index_only_entries"],
         "timing": {
             "backup_ms": backup_duration_ms,
@@ -831,6 +931,7 @@ def restore_backup(paths: Paths, backup_path: str | None) -> dict[str, object]:
         "lock_wait_ms": restore_db_summary["lock_wait_ms"],
         "lock_attempts": restore_db_summary["attempts"],
         "rewritten_index_entries": index_summary["rewritten_index_entries"],
+        "pruned_session_index_entries": index_summary["pruned_session_index_entries"],
         "timing": {
             "backup_ms": backup_duration_ms,
             "database_ms": restore_db_duration_ms,
